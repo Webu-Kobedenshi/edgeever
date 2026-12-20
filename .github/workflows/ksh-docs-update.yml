@@ -1,0 +1,109 @@
+name: Update ksh-docs
+
+# https://ksh-docs.junhat6.com を、上流 (tianma-if/edgeever) の最新の正式版に週 1 回で合わせる。
+# デプロイは上流のタグから直接行う。このリポジトリのブランチの中身は本番に出ない。
+# 鍵は main だけが使える environment「production」にある。
+
+on:
+  schedule:
+    - cron: "17 19 * * 0" # 毎週月曜 4:17 (JST)
+  workflow_dispatch: # 同じ版でも出し直す
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ksh-docs-update
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      EDGE_EVER_WORKER_NAME: ksh-docs
+      EDGE_EVER_WORKERS_DEV: "false"
+      EDGE_EVER_D1_DATABASE_NAME: ksh-docs
+      EDGE_EVER_R2_BUCKET_NAME: ksh-docs-resources
+      EDGE_EVER_CUSTOM_DOMAIN: ksh-docs.junhat6.com
+      EDGE_EVER_DEPLOYMENT_URL: https://ksh-docs.junhat6.com
+      EDGE_EVER_DEPLOYMENT_TRIGGER: github_actions
+      EDGE_EVER_DEPLOYMENT_METHOD: github_actions
+    steps:
+      - name: Compare versions
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api repos/tianma-if/edgeever/releases/latest --jq .tag_name)"
+          [[ "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected tag: ${tag}" >&2; exit 1; }
+          live="v$(curl -fsS --retry 3 "${EDGE_EVER_DEPLOYMENT_URL}/api/release" | jq -r .version || echo unknown)"
+          echo "upstream=${tag} live=${live}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          if [ "${tag}" != "${live}" ] || [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "needed=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: steps.version.outputs.needed == 'true'
+        with:
+          repository: tianma-if/edgeever
+          ref: ${{ steps.version.outputs.tag }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: steps.version.outputs.needed == 'true'
+
+      - name: Build
+        if: steps.version.outputs.needed == 'true'
+        run: bun install --frozen-lockfile && bun run build:cloudflare
+
+      - name: Deploy
+        if: steps.version.outputs.needed == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EDGE_EVER_USE_EXISTING_AUTH_SECRET: "true"
+        run: bun run deploy:ci
+
+      - name: Verify live version
+        if: steps.version.outputs.needed == 'true'
+        env:
+          WANT: ${{ steps.version.outputs.tag }}
+        run: |
+          for _ in 1 2 3 4 5 6; do
+            live="v$(curl -fsS "${EDGE_EVER_DEPLOYMENT_URL}/api/release" | jq -r .version || true)"
+            [ "${live}" = "${WANT}" ] && echo "live=${live}" && exit 0
+            sleep 10
+          done
+          echo "::error::live=${live} want=${WANT}"; exit 1
+
+  # 動いている版のソースを、このリポジトリの mirror ブランチに写す (上流の workflow は除く)。
+  mirror:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: mirror
+      - name: Update mirror branch
+        env:
+          TAG: ${{ needs.deploy.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch -q --depth 1 https://github.com/tianma-if/edgeever.git "refs/tags/${TAG}:refs/tags/${TAG}"
+          git read-tree "${TAG}^{commit}"
+          git rm -rq --cached .github/workflows
+          tree="$(git write-tree)"
+          if [ "${tree}" = "$(git rev-parse 'HEAD^{tree}')" ]; then echo "already ${TAG}"; exit 0; fi
+          export GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="${GIT_AUTHOR_NAME}" GIT_COMMITTER_EMAIL="${GIT_AUTHOR_EMAIL}"
+          commit="$(git commit-tree "${tree}" -p HEAD -m "mirror: EdgeEver ${TAG}")"
+          git push -q origin "${commit}:refs/heads/mirror"
